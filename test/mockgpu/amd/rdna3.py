@@ -42,11 +42,11 @@ class Instruction:
                            lds_release_cycles=2, masked=True)
       if len(lds_addr) != 32: raise ValueError("LDS timing requires all 32 lane addresses from execution")
       offset = getattr(instruction, "offset0") | (getattr(instruction, "offset1") << 8)
-      addresses = {(addr+offset) & 0xffffffff for lane, addr in enumerate(lds_addr) if exec_mask & (1<<lane)}
+      lane_groups = [{(lds_addr[lane]+offset) & 0xffffffff for lane in range(start, start+16) if exec_mask & (1<<lane)} for start in (0, 16)]
+      addresses = lane_groups[0] | lane_groups[1]
       if not addresses or any(addr % 4 for addr in addresses): raise NotImplementedError("empty or unaligned LDS accesses")
       conflicts = max(Counter(addr//4 % 32 for addr in addresses).values())
-      halves = [Counter(addr//4 % 32 for addr in {(lds_addr[lane]+offset) & 0xffffffff for lane in range(start, start+16)
-                                                if exec_mask & (1<<lane)}) for start in (0,16)]
+      halves = [Counter(addr//4 % 32 for addr in group) for group in lane_groups]
       minimum = 2 if op is DSOp.DS_STORE_B32 or not halves[0] or halves[0].keys() & halves[1].keys() else 1
       release = max(minimum, max(halves[0].values(), default=0))
       reads:tuple[int, ...] = (getattr(instruction, "addr").offset, EXEC_LO.offset)
@@ -143,6 +143,7 @@ class LDSPipeline:
 
   def step(self, cycle:int) -> list[tuple[int, int]]:
     for release, unit in sorted(x for x in self.releasing if x[0] <= cycle):
+      self.front_credit_wait = False
       for i, (admitted, extra_load_phase) in tuple(self.trace_pending.items()):
         if release <= admitted: continue
         self.trace_events[i] = release+int(extra_load_phase and unit == "lds_load")
@@ -150,7 +151,6 @@ class LDSPipeline:
     store_returned = any(t <= cycle for t in self.store_returns)
     load_returned = any(t <= cycle for t in self.load_returns)
     if store_returned: self.last_store_return = cycle
-    if any(t <= cycle for t,_ in self.releasing): self.front_credit_wait = False
     pending_payload = self.payload
     self.releasing = [(t,u) for t,u in self.releasing if t > cycle]
     self.load_returns = [t for t in self.load_returns if t > cycle]
